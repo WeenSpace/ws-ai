@@ -201,3 +201,173 @@ fn multi_workspace_copy_reports_failure_and_continues() {
         "Run tests.\n"
     );
 }
+
+#[test]
+fn managed_items_protect_edits_and_support_updates_and_removal() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let workspace = root.join("workspace");
+    let catalog = root.join("catalog");
+    let agent_home = root.join("agents");
+    let source = root.join("skill");
+    fs::create_dir(&workspace).unwrap();
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("SKILL.md"), "Original skill\n").unwrap();
+    fs::write(source.join("reference.md"), "Reference\n").unwrap();
+    let rule = root.join("rule.md");
+    fs::write(&rule, "Original rule\n").unwrap();
+    let options = [
+        "--catalog",
+        catalog.to_str().unwrap(),
+        "--agent-home",
+        agent_home.to_str().unwrap(),
+        "-w",
+        workspace.to_str().unwrap(),
+    ];
+    let exec = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ws-plugin-ai"))
+            .env("HOME", root)
+            .args(options)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for args in [
+        vec!["skill", "add", "review", source.to_str().unwrap()],
+        vec!["rule", "add", "testing", rule.to_str().unwrap()],
+        vec![
+            "agent",
+            "generate",
+            "reviewer",
+            "--industry",
+            "software",
+            "--role",
+            "reviewer",
+        ],
+    ] {
+        // Catalog commands do not accept workspace selection.
+        let output = Command::new(env!("CARGO_BIN_EXE_ws-plugin-ai"))
+            .env("HOME", root)
+            .args(&options[..4])
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    for (kind, name, path) in [
+        ("agent", "reviewer", ".claude/agents/reviewer.md"),
+        ("skill", "review", ".claude/skills/review"),
+        ("rule", "testing", ".claude/rules/testing.md"),
+    ] {
+        let add = ["workspace", "add", kind, name, "--target", "claude"];
+        assert!(exec(&add).status.success());
+        assert!(!exec(&add).status.success());
+        let destination = workspace.join(path);
+        let edited = if kind == "skill" {
+            destination.join("reference.md")
+        } else {
+            destination.clone()
+        };
+        fs::write(&edited, "Local edit\n").unwrap();
+        let update = ["workspace", "update", kind, name, "--target", "claude"];
+        let remove = ["workspace", "remove", kind, name, "--target", "claude"];
+        assert!(!exec(&update).status.success());
+        assert!(!exec(&remove).status.success());
+        assert_eq!(fs::read_to_string(&edited).unwrap(), "Local edit\n");
+        let forced = [
+            "workspace",
+            "update",
+            kind,
+            name,
+            "--target",
+            "claude",
+            "--force",
+        ];
+        assert!(exec(&forced).status.success());
+        assert!(exec(&remove).status.success());
+        assert!(!destination.exists());
+        assert!(!exec(&remove).status.success());
+    }
+}
+
+#[test]
+fn managed_update_uses_latest_catalog_and_never_adopts_existing_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let workspace = root.join("workspace");
+    let catalog = root.join("catalog");
+    fs::create_dir(&workspace).unwrap();
+    let source = root.join("rule.md");
+    fs::write(&source, "first\n").unwrap();
+    run(
+        root,
+        &[
+            "--catalog",
+            catalog.to_str().unwrap(),
+            "rule",
+            "add",
+            "testing",
+            source.to_str().unwrap(),
+        ],
+    );
+    let args = [
+        "--catalog",
+        catalog.to_str().unwrap(),
+        "-w",
+        workspace.to_str().unwrap(),
+    ];
+    let invoke = |command: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ws-plugin-ai"))
+            .env("HOME", root)
+            .args(args)
+            .args(command)
+            .output()
+            .unwrap()
+    };
+    let destination = workspace.join("AGENTS.md");
+    fs::write(&destination, "unmanaged\n").unwrap();
+    assert!(
+        !invoke(&["workspace", "add", "rule", "testing", "--target", "codex"])
+            .status
+            .success()
+    );
+    assert!(
+        !invoke(&[
+            "workspace",
+            "remove",
+            "rule",
+            "testing",
+            "--target",
+            "codex",
+            "--force"
+        ])
+        .status
+        .success()
+    );
+    assert_eq!(fs::read_to_string(&destination).unwrap(), "unmanaged\n");
+    fs::remove_file(&destination).unwrap();
+    assert!(
+        invoke(&["workspace", "add", "rule", "testing", "--target", "codex"])
+            .status
+            .success()
+    );
+    fs::write(catalog.join("rules/testing"), "second\n").unwrap();
+    assert!(
+        invoke(&[
+            "workspace",
+            "update",
+            "rule",
+            "testing",
+            "--target",
+            "codex"
+        ])
+        .status
+        .success()
+    );
+    assert_eq!(fs::read_to_string(destination).unwrap(), "second\n");
+}
