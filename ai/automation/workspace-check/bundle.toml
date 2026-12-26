@@ -1,0 +1,6 @@
+name = "workspace-check"
+description = "A local, read-only workspace change summary."
+
+[[files]]
+source = "scripts/summary.sh"
+destination = ".ws/automation/workspace-check/summary.sh"

@@ -24,7 +24,7 @@ impl Kind {
     }
 }
 
-fn target_name(target: Target) -> &'static str {
+pub(crate) fn target_name(target: Target) -> &'static str {
     match target {
         Target::Claude => "claude",
         Target::Codex => "codex",
@@ -104,28 +104,56 @@ fn change_in_namespace(
         .join(item.kind.name())
         .join(target_name(item.target))
         .join(&item.name);
-    let destination = checked_path(&workspace, &relative)?;
-    let record = checked_path(&workspace, &record_relative)?;
+    change_output(
+        &workspace,
+        &relative,
+        &record_relative,
+        action,
+        |stage, output| {
+            let render_root = stage.join("render");
+            fs::create_dir(&render_root)?;
+            render(&render_root, agent_home, catalog, item)?;
+            let rendered = render_root.join(&relative);
+            inspect_tree(&rendered)?;
+            fs::rename(&rendered, output).context("failed to stage rendered item")?;
+            Ok(())
+        },
+    )?;
+    println!(
+        "Managed {} '{}' for {} in {}.",
+        item.kind.name(),
+        item.name,
+        target_name(item.target),
+        workspace.display()
+    );
+    Ok(())
+}
+
+fn change_output(
+    workspace: &Path,
+    relative: &Path,
+    record_relative: &Path,
+    action: Action,
+    render_output: impl FnOnce(&Path, &Path) -> Result<()>,
+) -> Result<()> {
+    let destination = checked_path(workspace, relative)?;
+    let record = checked_path(workspace, record_relative)?;
     let (destination_exists, record_exists) = validate_state(&destination, &record, action)?;
     let staging = tempfile::Builder::new()
         .prefix(".ws-ai-stage-")
-        .tempdir_in(&workspace)
+        .tempdir_in(workspace)
         .context("failed to create workspace staging directory")?;
     let new_output = staging.path().join("new-output");
     let new_record = staging.path().join("new-record");
     if !matches!(action, Action::Remove(_)) {
-        let render_root = staging.path().join("render");
-        fs::create_dir(&render_root)?;
-        render(&render_root, agent_home, catalog, item)?;
-        let rendered = render_root.join(&relative);
-        inspect_tree(&rendered)?;
-        fs::rename(&rendered, &new_output).context("failed to stage rendered item")?;
+        render_output(staging.path(), &new_output)?;
+        inspect_tree(&new_output)?;
         fs::create_dir(&new_record)?;
         copy_tree(&new_output, &new_record.join("snapshot"))?;
         fs::create_dir_all(destination.parent().context("destination has no parent")?)?;
         fs::create_dir_all(record.parent().context("record has no parent")?)?;
-        checked_path(&workspace, &relative)?;
-        checked_path(&workspace, &record_relative)?;
+        checked_path(workspace, relative)?;
+        checked_path(workspace, record_relative)?;
     }
 
     let old_output = staging.path().join("old-output");
@@ -180,13 +208,45 @@ fn change_in_namespace(
     staging
         .close()
         .context("failed to clean workspace staging directory")?;
-    println!(
-        "Managed {} '{}' for {} in {}.",
-        item.kind.name(),
-        item.name,
-        target_name(item.target),
-        workspace.display()
-    );
+    Ok(())
+}
+
+pub(crate) fn bundle_file(
+    workspace: &Path,
+    source: &Path,
+    relative: &Path,
+    record_relative: &Path,
+    action: Action,
+    dry_run: bool,
+) -> Result<()> {
+    let workspace = workspace
+        .canonicalize()
+        .context("workspace does not exist")?;
+    let destination = checked_path(&workspace, relative)?;
+    let record = checked_path(&workspace, record_relative)?;
+    validate_state(&destination, &record, action)?;
+    if !matches!(action, Action::Remove(_)) {
+        inspect_tree(source)?;
+        if !fs::metadata(source)?.is_file() {
+            bail!("bundle source must be a regular file: {}", source.display());
+        }
+    }
+    if dry_run {
+        println!(
+            "Would manage {} in {}.",
+            relative.display(),
+            workspace.display()
+        );
+        return Ok(());
+    }
+    change_output(
+        &workspace,
+        relative,
+        record_relative,
+        action,
+        |_, output| copy_tree(source, output),
+    )?;
+    println!("Managed {} in {}.", relative.display(), workspace.display());
     Ok(())
 }
 
@@ -538,7 +598,7 @@ fn render(root: &Path, agent_home: &Path, catalog: &Path, item: &ItemArgs) -> Re
     }
 }
 
-fn checked_path(root: &Path, relative: &Path) -> Result<PathBuf> {
+pub(crate) fn checked_path(root: &Path, relative: &Path) -> Result<PathBuf> {
     let path = agents::workspace_destination(root, relative)?;
     let mut current = root.to_path_buf();
     for component in relative.components() {
@@ -595,6 +655,15 @@ fn same_tree(left: &Path, right: &Path) -> Result<bool> {
     let left_type = fs::symlink_metadata(left)?.file_type();
     let right_type = fs::symlink_metadata(right)?.file_type();
     if left_type.is_file() && right_type.is_file() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if fs::metadata(left)?.permissions().mode() & 0o777
+                != fs::metadata(right)?.permissions().mode() & 0o777
+            {
+                return Ok(false);
+            }
+        }
         return Ok(fs::read(left)? == fs::read(right)?);
     }
     if !left_type.is_dir() || !right_type.is_dir() {
@@ -619,6 +688,7 @@ fn copy_tree(source: &Path, destination: &Path) -> Result<()> {
         agents::copy_directory_contents(source, destination)?;
     } else {
         agents::write_new_file(destination, &fs::read(source)?)?;
+        fs::set_permissions(destination, fs::metadata(source)?.permissions())?;
     }
     Ok(())
 }

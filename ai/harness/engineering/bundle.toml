@@ -1,0 +1,6 @@
+name = "engineering"
+description = "A reusable, tool-neutral software engineering harness."
+
+[[files]]
+source = "instructions/workflow.md"
+destination = ".ws/harness/engineering/workflow.md"
