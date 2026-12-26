@@ -166,7 +166,7 @@ fn multi_workspace_copy_reports_failure_and_continues() {
     run(
         root,
         &[
-            "--catalog",
+            "--library",
             catalog.to_str().unwrap(),
             "rule",
             "add",

@@ -13,7 +13,7 @@ const MAX_IMPORTED_PROMPT_CHARS: usize = 18_000;
 
 #[derive(Clone, Subcommand)]
 pub enum AgentCommand {
-    /// List agents and imported reference folders in the local catalog.
+    /// List agents and imported reference folders in the local library.
     List {
         #[arg(long)]
         json: bool,
@@ -47,7 +47,7 @@ pub enum AgentCommand {
     },
     /// Validate an agent's required metadata and prompt.
     Validate { name: String },
-    /// Import a GitHub repository directory into the catalog as reference material.
+    /// Import a GitHub repository directory into the local library as reference material.
     Import {
         url: String,
         #[arg(long)]
@@ -260,6 +260,22 @@ pub fn copy_to_workspace(catalog: &Path, command: &AgentCommand, workspace: &Pat
     Ok(())
 }
 
+pub(crate) fn render_agent(
+    catalog: &Path,
+    name: &str,
+    target: AgentTarget,
+) -> Result<(PathBuf, String)> {
+    let path = agent_file(catalog, name)?;
+    let (metadata, body) = read_agent(&path)?;
+    if metadata.name != name {
+        bail!("agent name does not match directory '{name}'");
+    }
+    Ok((
+        default_target_path(name, target),
+        render_target(target, &metadata, &body)?,
+    ))
+}
+
 fn list_agents(catalog: &Path, json: bool) -> Result<()> {
     if !catalog.exists() {
         if json {
@@ -271,9 +287,9 @@ fn list_agents(catalog: &Path, json: bool) -> Result<()> {
     }
     let mut entries = Vec::new();
     for entry in fs::read_dir(catalog)
-        .with_context(|| format!("failed to read agent catalog {}", catalog.display()))?
+        .with_context(|| format!("failed to read agent library {}", catalog.display()))?
     {
-        let entry = entry.context("failed to read agent catalog entry")?;
+        let entry = entry.context("failed to read agent library entry")?;
         if !entry.file_type()?.is_dir() {
             continue;
         }
@@ -445,6 +461,17 @@ fn validate_agent_file(path: &Path) -> Result<()> {
         metadata.name, metadata.industry, metadata.market, character_count
     );
     Ok(())
+}
+
+pub(crate) fn validate_repository_agent(path: &Path, name: &str) -> Result<String> {
+    let (metadata, body) = read_agent(path)?;
+    if metadata.name != name {
+        bail!("agent name does not match directory '{name}'");
+    }
+    if body.trim().is_empty() || body.chars().count() > 30_000 {
+        bail!("agent prompt must contain 1 to 30000 characters");
+    }
+    Ok(metadata.description)
 }
 
 fn import_github_directory(
@@ -816,35 +843,15 @@ fn render_canonical(metadata: &AgentMetadata, body: &str) -> Result<String> {
 fn read_agent(path: &Path) -> Result<(AgentMetadata, String)> {
     let contents =
         fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?;
+    let contents = contents.replace("\r\n", "\n");
     let rest = contents
         .strip_prefix("---\n")
         .with_context(|| format!("{} must start with YAML frontmatter", path.display()))?;
     let (frontmatter, body) = rest
         .split_once("\n---\n")
         .with_context(|| format!("{} has no closing frontmatter delimiter", path.display()))?;
-    let mut values = std::collections::BTreeMap::new();
-    for line in frontmatter.lines() {
-        let (key, value) = line
-            .split_once(':')
-            .with_context(|| format!("invalid frontmatter line in {}", path.display()))?;
-        let value = value.trim();
-        let value = serde_json::from_str::<String>(value).unwrap_or_else(|_| value.to_owned());
-        values.insert(key.trim(), value);
-    }
-    let get = |key: &'static str| {
-        values
-            .get(key)
-            .cloned()
-            .with_context(|| format!("{} is missing '{key}' frontmatter", path.display()))
-    };
-    let metadata = AgentMetadata {
-        name: get("name")?,
-        description: get("description")?,
-        industry: get("industry")?,
-        role: get("role")?,
-        seniority: get("seniority")?,
-        market: get("market")?,
-    };
+    let metadata: AgentMetadata = serde_yaml::from_str(frontmatter)
+        .with_context(|| format!("invalid agent frontmatter in {}", path.display()))?;
     validate_name(&metadata.name)?;
     for (field, value) in [
         ("description", metadata.description.as_str()),
@@ -962,10 +969,10 @@ fn agent_file(catalog: &Path, name: &str) -> Result<PathBuf> {
 
 fn prepare_catalog(catalog: &Path) -> Result<PathBuf> {
     fs::create_dir_all(catalog)
-        .with_context(|| format!("failed to create agent catalog {}", catalog.display()))?;
+        .with_context(|| format!("failed to create agent library {}", catalog.display()))?;
     catalog
         .canonicalize()
-        .with_context(|| format!("failed to resolve agent catalog {}", catalog.display()))
+        .with_context(|| format!("failed to resolve agent library {}", catalog.display()))
 }
 
 pub(crate) fn write_new_file(path: &Path, contents: &[u8]) -> Result<()> {

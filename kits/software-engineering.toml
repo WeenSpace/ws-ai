@@ -1,0 +1,5 @@
+name = "software-engineering"
+description = "A reusable software delivery team for requirements, design, implementation, review, testing, security, and release."
+agents = ["requirements-analyst", "software-architect", "implementation-engineer", "principal-reviewer", "test-engineer", "security-engineer", "release-engineer"]
+skills = ["requirements", "architecture", "implementation", "engineering-review", "testing", "defensive-review", "release-readiness"]
+rules = ["change-safety", "evidence", "testing", "security-and-privacy", "release-control"]

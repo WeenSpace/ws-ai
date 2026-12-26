@@ -1,18 +1,19 @@
 # ws-ai
 
-The `ws` AI plugin and its reusable WeenSpace catalog live in
-[`WeenSpace/ws-ai`](https://github.com/WeenSpace/ws-ai). The catalog is source
-content in GitHub, not embedded in the executable:
+The `ws` AI plugin and reusable WeenSpace content live in
+[`WeenSpace/ws-ai`](https://github.com/WeenSpace/ws-ai). Content lives directly
+in GitHub, not in the executable:
 
 ```text
-catalog/agents/<name>/AGENT.md
-catalog/skills/<name>/SKILL.md
-catalog/rules/<name>.md
+agents/<name>/AGENT.md
+skills/<name>/SKILL.md
+rules/<name>.md
+kits/<name>.toml
 ```
 
-The initial original catalog focuses on software engineering. Agents, skills,
+The initial original content focuses on software engineering. Agents, skills,
 and rules are instructions for AI tools; they do not call a model themselves.
-Review catalog content before installing it.
+Review content before installing it.
 
 ## Install selected GitHub content
 
@@ -20,28 +21,40 @@ Install the AI plugin, then use the active `ws` workspace:
 
 ```sh
 ws plugin install ai --latest
-ws ai catalog list
-ws ai catalog add --agent principal-reviewer,test-engineer --skill testing --rule evidence
-ws ai catalog update --agent principal-reviewer --rule evidence
-ws ai catalog remove --agent principal-reviewer --rule evidence
+ws ai list
+ws ai list --search security
+ws ai validate
+ws ai add --agent principal-reviewer,test-engineer --skill testing --rule evidence
+ws ai update --agent principal-reviewer --rule evidence
+ws ai remove --agent principal-reviewer --rule evidence
 ```
 
 Repeat selection flags or pass comma-separated names. Use `--all` instead of
 names to select every item in the chosen Git ref:
 
 ```sh
-ws ai catalog add --all
-ws ai catalog add --skill testing --exclude-target cursor,gemini
-ws -w ./project ai catalog add --agent principal-reviewer --target copilot
-ws ai catalog add --agent principal-reviewer --ref v0.2.0
+ws ai add --all
+ws ai add --kit software-engineering --dry-run
+ws ai add --kit engineering-review --exclude-target cursor,gemini
+ws -w ./project ai add --agent principal-reviewer --target copilot
+ws ai add --agent principal-reviewer --ref v0.3.0
 ```
+
+Kits are declarative groups of named agents, skills, and rules, stored in the
+repository. Combine `--kit` with item selections or select several kits.
+`--dry-run` previews destinations and known conflicts without changing the
+workspace; permissions and concurrent changes can still cause an actual run to
+fail. It is also available for update and removal.
 
 `--target` selects only the named tools; otherwise all five are selected, with
 optional `--exclude-target`. `--ref` selects a branch, tag, or commit and
 defaults to `main`. Fetching requires `git` and network access. The resolved
-commit is printed. Named removal works offline; `remove --all` fetches the
-chosen ref and selects its current entries, so it does not include items that
-were deleted upstream. Use their names explicitly to remove them.
+commit is printed. Named removal works offline. Removal with `--all` or
+`--kit` fetches the chosen ref and selects its current entries; items removed
+from the ref or kit must be removed explicitly by name.
+
+The layout changed in v0.3.0: upgrade older plugins before using the current
+`main` branch. This version can also read the older v0.2.0 Git ref.
 
 Workspace selection follows `-w`, `--workspace-profile`, the active profile,
 or the current directory. `--all-workspaces` explicitly selects all profiles.
@@ -65,15 +78,17 @@ removal check them to protect local edits. `--force` permits replacing or
 removing modified managed content, not unrelated content. Symbolic links are
 rejected. Avoid concurrent edits or operations on the same managed items.
 
-## Local catalog
+## Local library
 
 The original `agent`, `skill`, and `rule` commands manage a separate local
-catalog. Their `copy` operations are unmanaged and are not adopted by GitHub
-catalog operations. `ws ai workspace add/update/remove` manages local catalog
-items separately. Use command help for details.
+library. Their `copy` operations are unmanaged and are not adopted by GitHub
+operations. `ws ai workspace add/update/remove` manages local items separately.
+Use command help for details.
 
 ## Development
 
-Build and test independently with `cargo test --locked`. The release workflow
+Run `ws ai validate --local .` in a checkout to check item metadata, bodies,
+symlinks, and kit references. Build and test independently with
+`cargo test --locked`. The release workflow
 publishes raw assets named `ws-plugin-ai-<rust-target>` with `.exe` on Windows;
 the host verifies the GitHub-provided SHA-256 digest before installation.

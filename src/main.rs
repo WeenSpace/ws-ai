@@ -17,7 +17,7 @@ struct Cli {
     config: Option<PathBuf>,
     #[arg(long, global = true)]
     agent_home: Option<PathBuf>,
-    #[arg(long, global = true)]
+    #[arg(long = "library", alias = "catalog", global = true)]
     catalog: Option<PathBuf>,
     #[arg(short = 'w', long, global = true, conflicts_with_all = ["workspace_profile", "all_workspaces"])]
     workspace: Option<PathBuf>,
@@ -46,12 +46,14 @@ enum Command {
         #[command(subcommand)]
         command: CatalogCommand,
     },
-    /// Safely manage catalog items installed in a workspace.
+    /// Safely manage local library items installed in a workspace.
     Workspace {
         #[command(subcommand)]
         command: WorkspaceCommand,
     },
-    /// Fetch and install reusable content from the ws-ai GitHub repository.
+    #[command(flatten)]
+    Remote(remote::CatalogCommand),
+    #[command(hide = true)]
     Catalog {
         #[command(subcommand)]
         command: remote::CatalogCommand,
@@ -69,9 +71,9 @@ struct ItemArgs {
 
 #[derive(Subcommand)]
 enum WorkspaceCommand {
-    /// Install a catalog item and record its original contents.
+    /// Install a local library item and record its original contents.
     Add(ItemArgs),
-    /// Replace a managed item with the current catalog version.
+    /// Replace a managed item with the current local library version.
     Update {
         #[command(flatten)]
         item: ItemArgs,
@@ -161,7 +163,9 @@ fn run(cli: Cli) -> Result<()> {
                 managed::run(root, &agent_home, &catalog, command)
             })?;
         }
-        Command::Catalog { ref command } => remote::run(&cli, command)?,
+        Command::Remote(ref command) | Command::Catalog { ref command } => {
+            remote::run(&cli, command)?
+        }
     }
     Ok(())
 }

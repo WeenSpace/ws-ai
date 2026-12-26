@@ -1,0 +1,5 @@
+name = "engineering-review"
+description = "A focused software review team with testing and evidence guidance."
+agents = ["principal-reviewer", "test-engineer"]
+skills = ["engineering-review", "testing"]
+rules = ["evidence", "testing"]
