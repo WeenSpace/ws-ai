@@ -1,6 +1,7 @@
 use crate::{Cli, ItemArgs, Target, agents, managed, run_workspace_batch, selected_workspaces};
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
+use serde::Deserialize;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
@@ -17,10 +18,21 @@ const TARGETS: [Target; 5] = [
 
 #[derive(Subcommand)]
 pub(crate) enum CatalogCommand {
-    /// List the content currently available in the GitHub catalog.
+    /// List available agents, skills, rules, and kits.
     List {
         #[arg(long = "ref", default_value = "main")]
         reference: String,
+        /// Match a name or description.
+        #[arg(long)]
+        search: Option<String>,
+    },
+    /// Validate content and kit references.
+    Validate {
+        #[arg(long = "ref", default_value = "main")]
+        reference: String,
+        /// Validate a local ws-ai checkout instead of fetching GitHub.
+        #[arg(long)]
+        local: Option<std::path::PathBuf>,
     },
     /// Fetch and install selected items from GitHub.
     Add(Selection),
@@ -51,6 +63,9 @@ pub(crate) struct Selection {
     /// Rule names; repeat or separate with commas.
     #[arg(long, value_delimiter = ',', conflicts_with = "all")]
     rule: Vec<String>,
+    /// Kit names; repeat or separate with commas.
+    #[arg(long, value_delimiter = ',', conflicts_with = "all")]
+    kit: Vec<String>,
     /// Select all items in the chosen Git ref.
     #[arg(long)]
     all: bool,
@@ -68,6 +83,28 @@ pub(crate) struct Selection {
     /// Branch, tag, or commit in WeenSpace/ws-ai.
     #[arg(long = "ref", default_value = "main")]
     reference: String,
+    /// Preview actions and conflicts without changing the workspace.
+    #[arg(long)]
+    dry_run: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Kit {
+    name: String,
+    description: String,
+    #[serde(default)]
+    agents: Vec<String>,
+    #[serde(default)]
+    skills: Vec<String>,
+    #[serde(default)]
+    rules: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct SkillMetadata {
+    name: String,
+    description: String,
 }
 
 pub(crate) fn run(cli: &Cli, command: &CatalogCommand) -> Result<()> {
@@ -76,7 +113,9 @@ pub(crate) fn run(cli: &Cli, command: &CatalogCommand) -> Result<()> {
 
 fn run_with_repository(cli: &Cli, command: &CatalogCommand, repository: &str) -> Result<()> {
     let (reference, selection, action) = match command {
-        CatalogCommand::List { reference } => (reference, None, managed::Action::Add),
+        CatalogCommand::List { reference, .. } | CatalogCommand::Validate { reference, .. } => {
+            (reference, None, managed::Action::Add)
+        }
         CatalogCommand::Add(selection) => {
             (&selection.reference, Some(selection), managed::Action::Add)
         }
@@ -92,7 +131,7 @@ fn run_with_repository(cli: &Cli, command: &CatalogCommand, repository: &str) ->
         ),
     };
     if let CatalogCommand::Remove { selection, .. } = command {
-        if !selection.all {
+        if !selection.all && selection.kit.is_empty() {
             let items = requested(selection)?;
             let targets = selected_targets(selection)?;
             return apply(
@@ -102,16 +141,38 @@ fn run_with_repository(cli: &Cli, command: &CatalogCommand, repository: &str) ->
                 Path::new("."),
                 Path::new("."),
                 action,
+                selection.dry_run,
             );
         }
     }
-    let checkout = tempfile::tempdir().context("failed to prepare catalog checkout")?;
+    if let CatalogCommand::Validate {
+        local: Some(path), ..
+    } = command
+    {
+        validate_content(path)?;
+        println!("Content is valid: {}", path.display());
+        return Ok(());
+    }
+    let checkout = tempfile::tempdir().context("failed to prepare Git checkout")?;
     let repo = checkout.path().join("repository");
     fetch(repository, reference, &repo)?;
-    let content = repo.join("catalog");
+    let content = if repo.join("agents").exists() {
+        repo.clone()
+    } else {
+        repo.join("catalog")
+    };
+    if matches!(command, CatalogCommand::Validate { .. }) {
+        validate_content(&content)?;
+        println!("Content is valid.");
+        return Ok(());
+    }
     if let Some(selection) = selection {
         let items = select(&content, selection)?;
         let targets = selected_targets(selection)?;
+        for (kind, name) in &items {
+            description(&content, *kind, name)
+                .with_context(|| format!("invalid {} '{name}'", kind.name()))?;
+        }
         let normalized = checkout.path().join("normalized");
         fs::create_dir(&normalized)?;
         fs::create_dir(normalized.join("rules"))?;
@@ -148,13 +209,41 @@ fn run_with_repository(cli: &Cli, command: &CatalogCommand, repository: &str) ->
             &content.join("agents"),
             &normalized,
             action,
+            selection.dry_run,
         )?;
     } else {
-        for (kind, name) in available(&content)? {
-            println!("{}\t{name}", kind.name());
+        let query = match command {
+            CatalogCommand::List { search, .. } => search.as_deref(),
+            _ => None,
+        };
+        for (kind, name, description) in list_items(&content, query)? {
+            println!("{kind}\t{name}\t{description}");
         }
     }
     Ok(())
+}
+
+fn list_items(root: &Path, search: Option<&str>) -> Result<Vec<(String, String, String)>> {
+    let mut items = Vec::new();
+    for (kind, name) in available(root)? {
+        items.push((
+            kind.name().to_owned(),
+            name.clone(),
+            description(root, kind, &name)?,
+        ));
+    }
+    for (name, kit) in kits(root)? {
+        items.push(("kit".to_owned(), name, kit.description));
+    }
+    if let Some(query) = search {
+        let query = query.to_lowercase();
+        items.retain(|(_, name, description)| {
+            format!("{name} {description}")
+                .to_lowercase()
+                .contains(&query)
+        });
+    }
+    Ok(items)
 }
 
 fn apply(
@@ -164,6 +253,7 @@ fn apply(
     agent_home: &Path,
     catalog: &Path,
     action: managed::Action,
+    dry_run: bool,
 ) -> Result<()> {
     run_workspace_batch(selected_workspaces(cli)?, |root| {
         let mut failed = 0;
@@ -174,8 +264,12 @@ fn apply(
                     name: name.clone(),
                     target: *target,
                 };
-                if let Err(error) = managed::change_remote(root, agent_home, catalog, &item, action)
-                {
+                let result = if dry_run {
+                    managed::preview_remote(root, agent_home, catalog, &item, action)
+                } else {
+                    managed::change_remote(root, agent_home, catalog, &item, action)
+                };
+                if let Err(error) = result {
                     eprintln!(
                         "error: {} '{}' for {target:?}: {error:#}",
                         kind.name(),
@@ -186,7 +280,10 @@ fn apply(
             }
         }
         if failed > 0 {
-            bail!("{failed} catalog operation(s) failed; other operations may have completed");
+            if dry_run {
+                bail!("{failed} preview conflict(s); no workspace changes were made");
+            }
+            bail!("{failed} operation(s) failed; other operations may have completed");
         }
         Ok(())
     })
@@ -239,14 +336,14 @@ fn fetch(url: &str, reference: &str, destination: &Path) -> Result<()> {
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    eprintln!("Using ws-ai catalog {reference} at {commit}.");
+    eprintln!("Using ws-ai {reference} at {commit}.");
     Ok(())
 }
 
 fn available(catalog: &Path) -> Result<Vec<(managed::Kind, String)>> {
     let metadata = fs::symlink_metadata(catalog)?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        bail!("catalog must be a non-symlink directory");
+        bail!("content root must be a non-symlink directory");
     }
     let mut result = Vec::new();
     for (kind, dir) in [
@@ -258,7 +355,7 @@ fn available(catalog: &Path) -> Result<Vec<(managed::Kind, String)>> {
         let metadata = fs::symlink_metadata(&path)?;
         if metadata.file_type().is_symlink() || !metadata.is_dir() {
             bail!(
-                "catalog category must be a non-symlink directory: {}",
+                "content category must be a non-symlink directory: {}",
                 path.display()
             );
         }
@@ -269,14 +366,14 @@ fn available(catalog: &Path) -> Result<Vec<(managed::Kind, String)>> {
             let ty = entry.file_type()?;
             if ty.is_symlink() {
                 bail!(
-                    "catalog contains a symbolic link: {}",
+                    "content contains a symbolic link: {}",
                     entry.path().display()
                 );
             }
             let name = entry
                 .file_name()
                 .into_string()
-                .map_err(|_| anyhow::anyhow!("catalog name is not UTF-8"))?;
+                .map_err(|_| anyhow::anyhow!("content name is not UTF-8"))?;
             let name = if matches!(kind, managed::Kind::Rule) {
                 if !ty.is_file() {
                     bail!("rule entry must be a file");
@@ -296,10 +393,7 @@ fn available(catalog: &Path) -> Result<Vec<(managed::Kind, String)>> {
                 let metadata = fs::symlink_metadata(&expected)
                     .with_context(|| format!("missing {}", expected.display()))?;
                 if metadata.file_type().is_symlink() || !metadata.is_file() {
-                    bail!(
-                        "catalog item must contain a regular file: {}",
-                        expected.display()
-                    );
+                    bail!("item must contain a regular file: {}", expected.display());
                 }
                 name
             };
@@ -311,18 +405,157 @@ fn available(catalog: &Path) -> Result<Vec<(managed::Kind, String)>> {
     Ok(result)
 }
 
+fn description(root: &Path, kind: managed::Kind, name: &str) -> Result<String> {
+    match kind {
+        managed::Kind::Agent => agents::validate_repository_agent(
+            &root.join("agents").join(name).join("AGENT.md"),
+            name,
+        ),
+        managed::Kind::Skill => {
+            let path = root.join("skills").join(name).join("SKILL.md");
+            let contents = fs::read_to_string(&path)?.replace("\r\n", "\n");
+            let rest = contents
+                .strip_prefix("---\n")
+                .context("skill must begin with frontmatter")?;
+            let (frontmatter, body) = rest
+                .split_once("\n---\n")
+                .context("skill frontmatter is not closed")?;
+            let metadata: SkillMetadata = serde_yaml::from_str(frontmatter)
+                .with_context(|| format!("invalid skill frontmatter in {}", path.display()))?;
+            if metadata.name != name {
+                bail!("skill name must match directory '{name}'");
+            }
+            if metadata.description.trim().is_empty() || metadata.description.chars().count() > 1024
+            {
+                bail!("skill description must contain 1 to 1024 characters");
+            }
+            if body.trim().is_empty() {
+                bail!("skill body is empty");
+            }
+            Ok(metadata.description)
+        }
+        managed::Kind::Rule => {
+            let contents = fs::read_to_string(root.join("rules").join(format!("{name}.md")))?;
+            if contents.trim().is_empty()
+                || contents.starts_with("---\n")
+                || contents.starts_with("---\r\n")
+            {
+                bail!("rule must be non-empty plain Markdown without frontmatter");
+            }
+            Ok(contents.lines().next().unwrap_or_default().to_owned())
+        }
+    }
+}
+
+fn kits(root: &Path) -> Result<Vec<(String, Kit)>> {
+    let path = root.join("kits");
+    match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+            bail!("kits must be a non-symlink directory");
+        }
+        Ok(_) => {}
+    }
+    let mut result = Vec::new();
+    for entry in fs::read_dir(&path)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            bail!(
+                "kit must be a regular TOML file: {}",
+                entry.path().display()
+            );
+        }
+        let filename = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("kit name is not UTF-8"))?;
+        let name = filename
+            .strip_suffix(".toml")
+            .context("kit filename must end in .toml")?
+            .to_owned();
+        agents::validate_name(&name)?;
+        let kit: Kit = toml::from_str(&fs::read_to_string(entry.path())?)
+            .with_context(|| format!("invalid kit '{name}'"))?;
+        if kit.name != name || kit.description.trim().is_empty() {
+            bail!("kit '{name}' must have a matching name and a description");
+        }
+        if kit.agents.is_empty() && kit.skills.is_empty() && kit.rules.is_empty() {
+            bail!("kit '{name}' must include at least one item");
+        }
+        result.push((name, kit));
+    }
+    result.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(result)
+}
+
+fn validate_content(root: &Path) -> Result<()> {
+    let items = available(root)?;
+    for (kind, name) in &items {
+        let path = match kind {
+            managed::Kind::Agent => root.join("agents").join(name),
+            managed::Kind::Skill => root.join("skills").join(name),
+            managed::Kind::Rule => root.join("rules").join(format!("{name}.md")),
+        };
+        managed::inspect_tree(&path)?;
+        description(root, *kind, name)
+            .with_context(|| format!("invalid {} '{name}'", kind.name()))?;
+    }
+    for (name, kit) in kits(root)? {
+        for (kind, names) in [
+            (managed::Kind::Agent, kit.agents),
+            (managed::Kind::Skill, kit.skills),
+            (managed::Kind::Rule, kit.rules),
+        ] {
+            for item in names {
+                agents::validate_name(&item)?;
+                if !items
+                    .iter()
+                    .any(|(k, n)| k.name() == kind.name() && *n == item)
+                {
+                    bail!("kit '{name}' references unknown {} '{item}'", kind.name());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn select(catalog: &Path, selection: &Selection) -> Result<Vec<(managed::Kind, String)>> {
     let available = available(catalog)?;
     if selection.all {
         return Ok(available);
     }
-    let requested = requested(selection)?;
+    let mut requested = requested(selection)?;
+    let available_kits = kits(catalog)?;
+    for kit_name in &selection.kit {
+        agents::validate_name(kit_name)?;
+        let (_, kit) = available_kits
+            .iter()
+            .find(|(name, _)| name == kit_name)
+            .with_context(|| format!("unknown kit '{kit_name}'"))?;
+        for (kind, names) in [
+            (managed::Kind::Agent, &kit.agents),
+            (managed::Kind::Skill, &kit.skills),
+            (managed::Kind::Rule, &kit.rules),
+        ] {
+            for name in names {
+                agents::validate_name(name)?;
+                if !requested
+                    .iter()
+                    .any(|(k, n)| k.name() == kind.name() && n == name)
+                {
+                    requested.push((kind, name.clone()));
+                }
+            }
+        }
+    }
     for (kind, name) in &requested {
         if !available
             .iter()
             .any(|(k, n)| k.name() == kind.name() && n == name)
         {
-            bail!("unknown {} '{name}' in catalog", kind.name());
+            bail!("unknown {} '{name}'", kind.name());
         }
     }
     Ok(requested)
@@ -345,8 +578,8 @@ fn requested(selection: &Selection) -> Result<Vec<(managed::Kind, String)>> {
             }
         }
     }
-    if requested.is_empty() {
-        bail!("select --agent, --skill, --rule, or --all");
+    if requested.is_empty() && selection.kit.is_empty() {
+        bail!("select --agent, --skill, --rule, --kit, or --all");
     }
     Ok(requested)
 }
@@ -373,6 +606,18 @@ mod tests {
     use super::*;
     use clap::Parser;
 
+    fn populate(repo: &Path) {
+        for directory in ["agents", "skills", "rules", "kits"] {
+            let destination = repo.join(directory);
+            fs::create_dir(&destination).unwrap();
+            agents::copy_directory_contents(
+                &Path::new(env!("CARGO_MANIFEST_DIR")).join(directory),
+                &destination,
+            )
+            .unwrap();
+        }
+    }
+
     fn git(repo: &Path, args: &[&str]) {
         let output = Command::new("git")
             .arg("-C")
@@ -388,7 +633,7 @@ mod tests {
     }
 
     fn commit(repo: &Path, tag: &str) {
-        git(repo, &["add", "catalog"]);
+        git(repo, &["add", "agents", "skills", "rules", "kits"]);
         git(
             repo,
             &[
@@ -407,10 +652,10 @@ mod tests {
     }
 
     fn invoke(repo: &Path, workspace: &Path, args: &[&str]) -> Result<()> {
-        let mut arguments = vec!["ws-ai", "-w", workspace.to_str().unwrap(), "catalog"];
+        let mut arguments = vec!["ws-ai", "-w", workspace.to_str().unwrap()];
         arguments.extend_from_slice(args);
         let cli = Cli::try_parse_from(arguments)?;
-        let crate::Command::Catalog { ref command } = cli.command else {
+        let crate::Command::Remote(ref command) = cli.command else {
             unreachable!()
         };
         run_with_repository(&cli, command, repo.to_str().unwrap())
@@ -423,12 +668,7 @@ mod tests {
         let workspace = temp.path().join("project");
         fs::create_dir(&repo).unwrap();
         fs::create_dir(&workspace).unwrap();
-        fs::create_dir(repo.join("catalog")).unwrap();
-        agents::copy_directory_contents(
-            &Path::new(env!("CARGO_MANIFEST_DIR")).join("catalog"),
-            &repo.join("catalog"),
-        )
-        .unwrap();
+        populate(&repo);
         git(&repo, &["init", "-q"]);
         commit(&repo, "fixture-v1");
         fs::write(workspace.join("AGENTS.md"), "Existing Codex guidance.\n").unwrap();
@@ -471,11 +711,7 @@ mod tests {
                 .contains("ws-ai:rule:evidence")
         );
 
-        fs::write(
-            repo.join("catalog/rules/evidence.md"),
-            "Updated evidence rule.\n",
-        )
-        .unwrap();
+        fs::write(repo.join("rules/evidence.md"), "Updated evidence rule.\n").unwrap();
         commit(&repo, "fixture-v2");
         invoke(
             &repo,
@@ -507,12 +743,7 @@ mod tests {
         let workspace = temp.path().join("project");
         fs::create_dir(&repo).unwrap();
         fs::create_dir(&workspace).unwrap();
-        fs::create_dir(repo.join("catalog")).unwrap();
-        agents::copy_directory_contents(
-            &Path::new(env!("CARGO_MANIFEST_DIR")).join("catalog"),
-            &repo.join("catalog"),
-        )
-        .unwrap();
+        populate(&repo);
         git(&repo, &["init", "-q"]);
         commit(&repo, "fixture");
         assert!(
@@ -582,12 +813,7 @@ mod tests {
         let workspace = temp.path().join("project");
         fs::create_dir(&repo).unwrap();
         fs::create_dir(&workspace).unwrap();
-        fs::create_dir(repo.join("catalog")).unwrap();
-        agents::copy_directory_contents(
-            &Path::new(env!("CARGO_MANIFEST_DIR")).join("catalog"),
-            &repo.join("catalog"),
-        )
-        .unwrap();
+        populate(&repo);
         git(&repo, &["init", "-q"]);
         commit(&repo, "fixture");
         invoke(
@@ -597,8 +823,8 @@ mod tests {
         )
         .unwrap();
         let codex = fs::read_to_string(workspace.join("AGENTS.md")).unwrap();
-        assert_eq!(codex.matches("<!-- ws-ai:agent:").count(), 3);
-        assert_eq!(codex.matches("<!-- ws-ai:rule:").count(), 3);
+        assert_eq!(codex.matches("<!-- ws-ai:agent:").count(), 7);
+        assert_eq!(codex.matches("<!-- ws-ai:rule:").count(), 5);
         assert!(
             workspace
                 .join(".agents/skills/implementation/SKILL.md")
@@ -625,12 +851,7 @@ mod tests {
         let workspace = temp.path().join("project");
         fs::create_dir(&repo).unwrap();
         fs::create_dir(&workspace).unwrap();
-        fs::create_dir(repo.join("catalog")).unwrap();
-        agents::copy_directory_contents(
-            &Path::new(env!("CARGO_MANIFEST_DIR")).join("catalog"),
-            &repo.join("catalog"),
-        )
-        .unwrap();
+        populate(&repo);
         git(&repo, &["init", "-q"]);
         commit(&repo, "fixture");
         let config = temp.path().join("config.toml");
@@ -646,7 +867,6 @@ mod tests {
             "ws-ai",
             "--config",
             config.to_str().unwrap(),
-            "catalog",
             "add",
             "--ref",
             "fixture",
@@ -656,7 +876,7 @@ mod tests {
             "copilot",
         ])
         .unwrap();
-        let crate::Command::Catalog { ref command } = cli.command else {
+        let crate::Command::Remote(ref command) = cli.command else {
             unreachable!()
         };
         run_with_repository(&cli, command, repo.to_str().unwrap()).unwrap();
@@ -698,5 +918,180 @@ mod tests {
             fs::read_to_string(workspace.join(".github/skills/testing/SKILL.md")).unwrap(),
             "Local skill\n"
         );
+    }
+
+    #[test]
+    fn kit_preview_has_no_workspace_effects_and_detects_conflicts() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        let workspace = temp.path().join("project");
+        fs::create_dir(&repo).unwrap();
+        fs::create_dir(&workspace).unwrap();
+        populate(&repo);
+        git(&repo, &["init", "-q"]);
+        commit(&repo, "fixture");
+        let preview = [
+            "add",
+            "--ref",
+            "fixture",
+            "--kit",
+            "engineering-review",
+            "--target",
+            "copilot",
+            "--dry-run",
+        ];
+        invoke(&repo, &workspace, &preview).unwrap();
+        assert!(fs::read_dir(&workspace).unwrap().next().is_none());
+        let shared = workspace.join("AGENTS.md");
+        fs::write(&shared, "Existing instructions.\n").unwrap();
+        invoke(
+            &repo,
+            &workspace,
+            &[
+                "add",
+                "--ref",
+                "fixture",
+                "--kit",
+                "engineering-review",
+                "--target",
+                "codex",
+                "--dry-run",
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(&shared).unwrap(),
+            "Existing instructions.\n"
+        );
+        assert!(!workspace.join(".ws").exists());
+        invoke(
+            &repo,
+            &workspace,
+            &[
+                "add",
+                "--ref",
+                "fixture",
+                "--kit",
+                "engineering-review",
+                "--target",
+                "copilot",
+            ],
+        )
+        .unwrap();
+        assert!(
+            workspace
+                .join(".github/agents/principal-reviewer.agent.md")
+                .is_file()
+        );
+        assert!(workspace.join(".github/skills/testing/SKILL.md").is_file());
+        assert!(
+            !workspace
+                .join(".github/agents/software-architect.agent.md")
+                .exists()
+        );
+        assert!(invoke(&repo, &workspace, &preview).is_err());
+        let skill = workspace.join(".github/skills/testing/SKILL.md");
+        fs::write(&skill, "Local change\n").unwrap();
+        assert!(
+            invoke(
+                &repo,
+                &workspace,
+                &[
+                    "update",
+                    "--ref",
+                    "fixture",
+                    "--kit",
+                    "engineering-review",
+                    "--target",
+                    "copilot",
+                    "--dry-run"
+                ]
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read_to_string(skill).unwrap(), "Local change\n");
+    }
+
+    #[test]
+    fn content_search_and_validation_check_names_and_kit_references() {
+        let temp = tempfile::tempdir().unwrap();
+        populate(temp.path());
+        validate_content(temp.path()).unwrap();
+        let matches = list_items(temp.path(), Some("SECURITY")).unwrap();
+        assert!(
+            matches
+                .iter()
+                .any(|(kind, name, _)| kind == "agent" && name == "security-engineer")
+        );
+        assert!(
+            matches
+                .iter()
+                .any(|(kind, name, _)| kind == "rule" && name == "security-and-privacy")
+        );
+        assert!(!matches.iter().any(|(_, name, _)| name == "requirements"));
+        let kit = temp.path().join("kits/broken.toml");
+        fs::write(
+            &kit,
+            "name = \"broken\"\ndescription = \"Invalid\"\nagents = [\"missing\"]\n",
+        )
+        .unwrap();
+        assert!(validate_content(temp.path()).is_err());
+        fs::remove_file(kit).unwrap();
+        fs::write(
+            temp.path().join("skills/testing/SKILL.md"),
+            "---\nname: wrong\ndescription: Tests\n---\nBody\n",
+        )
+        .unwrap();
+        assert!(validate_content(temp.path()).is_err());
+        fs::write(
+            temp.path().join("skills/testing/SKILL.md"),
+            "---\nname: testing\ndescription: [invalid\n---\nBody\n",
+        )
+        .unwrap();
+        assert!(validate_content(temp.path()).is_err());
+        fs::write(
+            temp.path().join("skills/testing/SKILL.md"),
+            "---\r\nname: testing\r\ndescription: Test behavior\r\n---\r\nBody\r\n",
+        )
+        .unwrap();
+        validate_content(temp.path()).unwrap();
+    }
+
+    #[test]
+    fn old_tag_layout_remains_supported() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        let workspace = temp.path().join("project");
+        fs::create_dir(&repo).unwrap();
+        fs::create_dir(&workspace).unwrap();
+        let content = repo.join("catalog");
+        fs::create_dir(&content).unwrap();
+        populate(&content);
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["add", "catalog"]);
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "Legacy fixture\n\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>",
+            ],
+        );
+        git(&repo, &["tag", "legacy"]);
+        invoke(
+            &repo,
+            &workspace,
+            &[
+                "add", "--ref", "legacy", "--skill", "testing", "--target", "copilot",
+            ],
+        )
+        .unwrap();
+        assert!(workspace.join(".github/skills/testing/SKILL.md").is_file());
     }
 }

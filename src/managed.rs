@@ -206,7 +206,7 @@ pub(crate) fn change_remote(
     change_in_namespace(workspace, agent_home, catalog, item, action, "github")
 }
 
-fn change_section(
+pub(crate) fn preview_remote(
     workspace: &Path,
     agent_home: &Path,
     catalog: &Path,
@@ -218,10 +218,64 @@ fn change_section(
         .canonicalize()
         .context("workspace does not exist")?;
     let destination = checked_path(&root, &relative_destination(item)?)?;
+    let is_section = matches!(
+        (item.kind, item.target),
+        (Kind::Agent | Kind::Rule, Target::Codex) | (Kind::Rule, Target::Gemini)
+    );
+    if is_section {
+        section_state(&root, item, action)?;
+    } else {
+        let record = checked_path(
+            &root,
+            &Path::new(".ws/ai/managed/github")
+                .join(item.kind.name())
+                .join(target_name(item.target))
+                .join(&item.name),
+        )?;
+        validate_state(&destination, &record, action)?;
+    }
+    if !matches!(action, Action::Remove(_)) {
+        let render_root = tempfile::tempdir().context("failed to prepare preview")?;
+        render(render_root.path(), agent_home, catalog, item)?;
+        let output = render_root.path().join(relative_destination(item)?);
+        inspect_tree(&output)?;
+        if is_section {
+            let body = fs::read_to_string(output)?;
+            if body.contains("<!-- ws-ai:") || body.contains("<!-- /ws-ai:") {
+                bail!("content must not contain ws-ai section markers");
+            }
+        }
+    }
+    let verb = match action {
+        Action::Add => "add",
+        Action::Update(_) => "update",
+        Action::Remove(_) => "remove",
+    };
+    println!(
+        "Would {verb} {} '{}' for {}: {}",
+        item.kind.name(),
+        item.name,
+        target_name(item.target),
+        destination.display()
+    );
+    Ok(())
+}
+
+struct SectionState {
+    destination: PathBuf,
+    record: PathBuf,
+    record_exists: bool,
+    begin: String,
+    end: String,
+    previous: String,
+    range: Option<(usize, usize)>,
+}
+
+fn section_state(root: &Path, item: &ItemArgs, action: Action) -> Result<SectionState> {
+    let destination = checked_path(root, &relative_destination(item)?)?;
     let record = checked_path(
-        &root,
-        &Path::new(".ws/ai/managed")
-            .join("github")
+        root,
+        &Path::new(".ws/ai/managed/github")
             .join(item.kind.name())
             .join(target_name(item.target))
             .join(&item.name),
@@ -282,6 +336,37 @@ fn change_section(
             }
         }
     }
+    Ok(SectionState {
+        destination,
+        record,
+        record_exists,
+        begin,
+        end,
+        previous,
+        range,
+    })
+}
+
+fn change_section(
+    workspace: &Path,
+    agent_home: &Path,
+    catalog: &Path,
+    item: &ItemArgs,
+    action: Action,
+) -> Result<()> {
+    agents::validate_name(&item.name)?;
+    let root = workspace
+        .canonicalize()
+        .context("workspace does not exist")?;
+    let SectionState {
+        destination,
+        record,
+        record_exists,
+        begin,
+        end,
+        previous,
+        range,
+    } = section_state(&root, item, action)?;
     let stage = tempfile::Builder::new()
         .prefix(".ws-ai-stage-")
         .tempdir_in(&root)?;
@@ -293,7 +378,7 @@ fn change_section(
         render(&render_root, agent_home, catalog, item)?;
         let body = fs::read_to_string(render_root.join(relative_destination(item)?))?;
         if body.contains("<!-- ws-ai:") || body.contains("<!-- /ws-ai:") {
-            bail!("catalog content must not contain ws-ai section markers");
+            bail!("content must not contain ws-ai section markers");
         }
         format!("{begin}\n{}\n{end}", body.trim_end())
     };
@@ -429,15 +514,12 @@ fn validate_state(destination: &Path, record: &Path, action: Action) -> Result<(
 
 fn render(root: &Path, agent_home: &Path, catalog: &Path, item: &ItemArgs) -> Result<()> {
     match item.kind {
-        Kind::Agent => agents::copy_to_workspace(
-            agent_home,
-            &agents::AgentCommand::Copy {
-                name: item.name.clone(),
-                target: agent_target(item.target),
-                to: None,
-            },
-            root,
-        ),
+        Kind::Agent => {
+            let (relative, contents) =
+                agents::render_agent(agent_home, &item.name, agent_target(item.target))?;
+            let destination = agents::workspace_destination(root, &relative)?;
+            agents::write_new_file(&destination, contents.as_bytes())
+        }
         Kind::Skill => {
             let source =
                 agents::workspace_destination(&catalog.join("skills"), Path::new(&item.name))?;
@@ -486,7 +568,7 @@ fn exists(path: &Path) -> Result<bool> {
     }
 }
 
-fn inspect_tree(path: &Path) -> Result<()> {
+pub(crate) fn inspect_tree(path: &Path) -> Result<()> {
     let metadata = fs::symlink_metadata(path)?;
     if metadata.file_type().is_symlink() {
         bail!("refusing symbolic link {}", path.display());
