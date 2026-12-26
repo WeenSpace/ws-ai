@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -7,6 +7,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 mod agents;
+mod managed;
+mod remote;
 
 #[derive(Parser)]
 #[command(name = "ws ai", about = "Manage AI agents, skills, and rules")]
@@ -44,6 +46,47 @@ enum Command {
         #[command(subcommand)]
         command: CatalogCommand,
     },
+    /// Safely manage catalog items installed in a workspace.
+    Workspace {
+        #[command(subcommand)]
+        command: WorkspaceCommand,
+    },
+    /// Fetch and install reusable content from the ws-ai GitHub repository.
+    Catalog {
+        #[command(subcommand)]
+        command: remote::CatalogCommand,
+    },
+}
+
+#[derive(Clone, Args)]
+struct ItemArgs {
+    #[arg(value_enum)]
+    kind: managed::Kind,
+    name: String,
+    #[arg(long, value_enum)]
+    target: Target,
+}
+
+#[derive(Subcommand)]
+enum WorkspaceCommand {
+    /// Install a catalog item and record its original contents.
+    Add(ItemArgs),
+    /// Replace a managed item with the current catalog version.
+    Update {
+        #[command(flatten)]
+        item: ItemArgs,
+        /// Replace locally modified managed contents.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Remove an item previously installed by workspace add.
+    Remove {
+        #[command(flatten)]
+        item: ItemArgs,
+        /// Remove locally modified managed contents.
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -60,7 +103,7 @@ enum CatalogCommand {
     },
 }
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum Target {
     Claude,
     Codex,
@@ -109,6 +152,16 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Skill { ref command } => run_catalog(&cli, &catalog, "skills", command)?,
         Command::Rule { ref command } => run_catalog(&cli, &catalog, "rules", command)?,
+        Command::Workspace { ref command } => {
+            let agent_home = cli
+                .agent_home
+                .clone()
+                .unwrap_or_else(agents::default_catalog_path);
+            run_workspace_batch(selected_workspaces(&cli)?, |root| {
+                managed::run(root, &agent_home, &catalog, command)
+            })?;
+        }
+        Command::Catalog { ref command } => remote::run(&cli, command)?,
     }
     Ok(())
 }

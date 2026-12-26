@@ -76,6 +76,10 @@ pub enum AgentTarget {
     Copilot,
     /// Claude Code subagent profile.
     Claude,
+    /// Cursor subagent profile.
+    CursorAgent,
+    /// Gemini CLI subagent profile.
+    GeminiAgent,
     /// Cursor project rule (not a delegated agent).
     CursorRule,
     /// Gemini CLI custom prompt command (not a delegated agent).
@@ -862,7 +866,7 @@ fn render_target(target: AgentTarget, metadata: &AgentMetadata, body: &str) -> R
         AgentTarget::Copilot => {
             format!("---\nname: {name}\ndescription: {description}\n---\n\n{body}\n")
         }
-        AgentTarget::Claude => format!(
+        AgentTarget::Claude | AgentTarget::CursorAgent | AgentTarget::GeminiAgent => format!(
             "---\nname: {}\ndescription: {description}\n---\n\n{body}\n",
             metadata.name
         ),
@@ -886,11 +890,13 @@ fn render_target(target: AgentTarget, metadata: &AgentMetadata, body: &str) -> R
     Ok(rendered)
 }
 
-fn default_target_path(name: &str, target: AgentTarget) -> PathBuf {
+pub(crate) fn default_target_path(name: &str, target: AgentTarget) -> PathBuf {
     match target {
         AgentTarget::Portable => PathBuf::from(".agents").join(format!("{name}.md")),
         AgentTarget::Copilot => PathBuf::from(".github/agents").join(format!("{name}.agent.md")),
         AgentTarget::Claude => PathBuf::from(".claude/agents").join(format!("{name}.md")),
+        AgentTarget::CursorAgent => PathBuf::from(".cursor/agents").join(format!("{name}.md")),
+        AgentTarget::GeminiAgent => PathBuf::from(".gemini/agents").join(format!("{name}.md")),
         AgentTarget::CursorRule => PathBuf::from(".cursor/rules").join(format!("{name}.mdc")),
         AgentTarget::GeminiCommand => {
             PathBuf::from(".gemini/commands").join(format!("{name}.toml"))
@@ -906,6 +912,8 @@ fn target_name(target: AgentTarget) -> &'static str {
         AgentTarget::Portable => "portable Markdown",
         AgentTarget::Copilot => "Copilot agent",
         AgentTarget::Claude => "Claude subagent",
+        AgentTarget::CursorAgent => "Cursor subagent",
+        AgentTarget::GeminiAgent => "Gemini subagent",
         AgentTarget::CursorRule => "Cursor rule",
         AgentTarget::GeminiCommand => "Gemini custom command",
         AgentTarget::CodexInstructions => "Codex project instructions",
