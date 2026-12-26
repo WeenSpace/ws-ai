@@ -17,7 +17,12 @@ struct Cli {
     config: Option<PathBuf>,
     #[arg(long, global = true)]
     agent_home: Option<PathBuf>,
-    #[arg(long = "library", alias = "catalog", global = true)]
+    #[arg(
+        long = "library",
+        alias = "catalog",
+        value_name = "DIRECTORY",
+        global = true
+    )]
     catalog: Option<PathBuf>,
     #[arg(short = 'w', long, global = true, conflicts_with_all = ["workspace_profile", "all_workspaces"])]
     workspace: Option<PathBuf>,
