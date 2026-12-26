@@ -1,14 +1,15 @@
-# ws-ai
+# ws-awesome
 
 The `ws` AI plugin and reusable WeenSpace content live in
-[`WeenSpace/ws-ai`](https://github.com/WeenSpace/ws-ai). Content lives directly
+[`WeenSpace/ws-awesome`](https://github.com/WeenSpace/ws-awesome). Content lives directly
 in GitHub, not in the executable:
 
 ```text
-agents/<name>/AGENT.md
-skills/<name>/SKILL.md
-rules/<name>.md
-kits/<name>.toml
+ai/agents/<name>/AGENT.md
+ai/skills/<name>/SKILL.md
+ai/rules/<name>.md
+ai/kits/<name>.toml
+ai/{hooks,harness,automation}/<name>/bundle.toml
 ```
 
 The initial original content focuses on software engineering. Agents, skills,
@@ -27,6 +28,11 @@ ws ai validate
 ws ai add --agent principal-reviewer,test-engineer --skill testing --rule evidence
 ws ai update --agent principal-reviewer --rule evidence
 ws ai remove --agent principal-reviewer --rule evidence
+ws ai list --files
+ws ai add --hook change-check --harness engineering --automation workspace-check --workspaces dev,prod --dry-run
+ws ai add --file hooks/change-check/scripts --workspaces dev,prod --target claude
+ws ai update --hook change-check --workspaces dev,prod --target claude
+ws ai remove --hook change-check --workspaces dev,prod --target claude
 ```
 
 Repeat selection flags or pass comma-separated names. Use `--all` instead of
@@ -49,17 +55,54 @@ fail. It is also available for update and removal.
 `--target` selects only the named tools; otherwise all five are selected, with
 optional `--exclude-target`. `--ref` selects a branch, tag, or commit and
 defaults to `main`. Fetching requires `git` and network access. The resolved
-commit is printed. Named removal works offline. Removal with `--all` or
-`--kit` fetches the chosen ref and selects its current entries; items removed
-from the ref or kit must be removed explicitly by name.
+commit is printed. Named agent, skill, and rule removal works offline. Bundle,
+nested-file, `--all`, and `--kit` removal fetch the chosen ref and select its
+current entries; use the original ref for bundle files that have since moved.
 
-The layout changed in v0.3.0: upgrade older plugins before using the current
-`main` branch. This version can also read the older v0.2.0 Git ref.
+The `ai/` layout requires the updated plugin in this branch. Existing released
+plugins through v0.3.1 cannot read it from `main`; until an updated release is
+published and installed, use `--ref v0.3.1` with those plugins. The updated
+plugin also reads the older root and `catalog/` layouts.
 
 Workspace selection follows `-w`, `--workspace-profile`, the active profile,
-or the current directory. `--all-workspaces` explicitly selects all profiles.
+or the current directory. `--workspaces dev,prod` selects specific registered
+names; it can also be repeated. `--all-workspaces` selects all profiles.
 Items and workspaces are processed sequentially; failures are reported and
 other operations may have completed.
+
+`--file CATEGORY/NAME/PATH` selects a nested file or directory from a bundle
+or a skill. Run `ws ai list --files` to see selectors. A partial skill copy
+does not install the rest of the skill or automatically supply `SKILL.md`;
+do not mix partial-file management with a whole managed skill at the same
+destination. Bundle and nested-file removal fetch the selected `--ref`, so use
+the original ref to remove files that no longer exist in the current ref.
+
+### Bundles
+
+Each named bundle contains a `bundle.toml` and source files beneath the same
+directory. A manifest can map one source file to several destinations:
+
+```toml
+name = "example"
+description = "Describe what this bundle provides."
+
+[[files]]
+source = "scripts/check.sh"
+destination = ".claude/hooks/check.sh"
+target = "claude"
+```
+
+`target` is optional for shared files; supported values are `claude`, `codex`,
+`copilot`, `gemini`, and `cursor`. Paths are relative and cannot escape their
+roots, use symbolic links, or write Git internals or ws management records.
+Kits may reference bundles with `hooks`, `harnesses`, and `automation` arrays.
+Duplicate selected destinations are rejected. Scripts retain executable
+permissions on Unix.
+
+The CLI only copies files; it does not run or register hooks. Review bundles
+before installation: copied configuration or workflow files can cause tools
+or services to execute code later. The included `change-check` hook script is
+not registered automatically. `--force` applies only to previously managed files.
 
 | Target | Agent | Skill | Rule |
 | --- | --- | --- | --- |

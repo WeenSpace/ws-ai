@@ -1,4 +1,6 @@
-use crate::{Cli, ItemArgs, Target, agents, managed, run_workspace_batch, selected_workspaces};
+use crate::{
+    Cli, ItemArgs, Target, agents, bundles, managed, run_workspace_batch, selected_workspaces,
+};
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 use serde::Deserialize;
@@ -7,7 +9,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-const REPOSITORY: &str = "https://github.com/WeenSpace/ws-ai.git";
+const REPOSITORY: &str = "https://github.com/WeenSpace/ws-awesome.git";
 const TARGETS: [Target; 5] = [
     Target::Claude,
     Target::Codex,
@@ -25,6 +27,9 @@ pub(crate) enum CatalogCommand {
         /// Match a name or description.
         #[arg(long)]
         search: Option<String>,
+        /// Include nested bundle file selectors and destinations.
+        #[arg(long)]
+        files: bool,
     },
     /// Validate content and kit references.
     Validate {
@@ -66,6 +71,18 @@ pub(crate) struct Selection {
     /// Kit names; repeat or separate with commas.
     #[arg(long, value_delimiter = ',', conflicts_with = "all")]
     kit: Vec<String>,
+    /// Hook bundle names; repeat or separate with commas.
+    #[arg(long, value_delimiter = ',', conflicts_with = "all")]
+    hook: Vec<String>,
+    /// Harness bundle names; repeat or separate with commas.
+    #[arg(long, value_delimiter = ',', conflicts_with = "all")]
+    harness: Vec<String>,
+    /// Automation bundle names; repeat or separate with commas.
+    #[arg(long, value_delimiter = ',', conflicts_with = "all")]
+    automation: Vec<String>,
+    /// Select nested skill or bundle files/directories: CATEGORY/NAME/PATH.
+    #[arg(long, value_delimiter = ',', conflicts_with = "all")]
+    file: Vec<String>,
     /// Select all items in the chosen Git ref.
     #[arg(long)]
     all: bool,
@@ -80,7 +97,7 @@ pub(crate) struct Selection {
     /// Exclude targets from the default set of all targets.
     #[arg(long, value_enum, value_delimiter = ',')]
     exclude_target: Vec<Target>,
-    /// Branch, tag, or commit in WeenSpace/ws-ai.
+    /// Branch, tag, or commit in WeenSpace/ws-awesome.
     #[arg(long = "ref", default_value = "main")]
     reference: String,
     /// Preview actions and conflicts without changing the workspace.
@@ -99,6 +116,12 @@ struct Kit {
     skills: Vec<String>,
     #[serde(default)]
     rules: Vec<String>,
+    #[serde(default)]
+    hooks: Vec<String>,
+    #[serde(default)]
+    harnesses: Vec<String>,
+    #[serde(default)]
+    automation: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -131,7 +154,13 @@ fn run_with_repository(cli: &Cli, command: &CatalogCommand, repository: &str) ->
         ),
     };
     if let CatalogCommand::Remove { selection, .. } = command {
-        if !selection.all && selection.kit.is_empty() {
+        if !selection.all
+            && selection.kit.is_empty()
+            && selection.hook.is_empty()
+            && selection.harness.is_empty()
+            && selection.automation.is_empty()
+            && selection.file.is_empty()
+        {
             let items = requested(selection)?;
             let targets = selected_targets(selection)?;
             return apply(
@@ -149,18 +178,14 @@ fn run_with_repository(cli: &Cli, command: &CatalogCommand, repository: &str) ->
         local: Some(path), ..
     } = command
     {
-        validate_content(path)?;
+        validate_content(&content_root(path))?;
         println!("Content is valid: {}", path.display());
         return Ok(());
     }
     let checkout = tempfile::tempdir().context("failed to prepare Git checkout")?;
     let repo = checkout.path().join("repository");
     fetch(repository, reference, &repo)?;
-    let content = if repo.join("agents").exists() {
-        repo.clone()
-    } else {
-        repo.join("catalog")
-    };
+    let content = content_root(&repo);
     if matches!(command, CatalogCommand::Validate { .. }) {
         validate_content(&content)?;
         println!("Content is valid.");
@@ -169,6 +194,51 @@ fn run_with_repository(cli: &Cli, command: &CatalogCommand, repository: &str) ->
     if let Some(selection) = selection {
         let items = select(&content, selection)?;
         let targets = selected_targets(selection)?;
+        let mut hooks = selection.hook.clone();
+        let mut harnesses = selection.harness.clone();
+        let mut automation = selection.automation.clone();
+        let available_kits = kits(&content)?;
+        for name in &selection.kit {
+            let (_, kit) = available_kits
+                .iter()
+                .find(|(kit, _)| kit == name)
+                .with_context(|| format!("unknown kit '{name}'"))?;
+            hooks.extend(kit.hooks.iter().cloned());
+            harnesses.extend(kit.harnesses.iter().cloned());
+            automation.extend(kit.automation.iter().cloned());
+        }
+        let (skill_paths, bundle_paths): (Vec<_>, Vec<_>) = selection
+            .file
+            .iter()
+            .cloned()
+            .partition(|path| path.starts_with("skills/"));
+        for path in &skill_paths {
+            let name = path.split('/').nth(1).context("missing skill name")?;
+            agents::validate_name(name)?;
+            if items
+                .iter()
+                .any(|(kind, item)| matches!(kind, managed::Kind::Skill) && item == name)
+            {
+                bail!("select either the whole skill '{name}' or its nested files, not both");
+            }
+            description(&content, managed::Kind::Skill, name)
+                .with_context(|| format!("invalid skill '{name}'"))?;
+        }
+        let mut bundle_items = bundles::select(
+            &bundles::discover(&content)?,
+            &[
+                ("hooks", &hooks),
+                ("harness", &harnesses),
+                ("automation", &automation),
+            ],
+            &bundle_paths,
+            selection.all,
+            &targets,
+        )?;
+        bundle_items.extend(bundles::skill_files(&content, &skill_paths, &targets)?);
+        if items.is_empty() && bundle_items.is_empty() {
+            bail!("no items match the selected targets");
+        }
         for (kind, name) in &items {
             description(&content, *kind, name)
                 .with_context(|| format!("invalid {} '{name}'", kind.name()))?;
@@ -202,28 +272,47 @@ fn run_with_repository(cli: &Cli, command: &CatalogCommand, repository: &str) ->
                 agents::copy_directory_contents(&source, &destination)?;
             }
         }
-        apply(
-            cli,
-            &items,
-            &targets,
-            &content.join("agents"),
-            &normalized,
-            action,
-            selection.dry_run,
-        )?;
+        if !items.is_empty() {
+            apply(
+                cli,
+                &items,
+                &targets,
+                &content.join("agents"),
+                &normalized,
+                action,
+                selection.dry_run,
+            )?;
+        }
+        if !bundle_items.is_empty() {
+            bundles::apply(cli, &bundle_items, action, selection.dry_run)?;
+        }
     } else {
-        let query = match command {
-            CatalogCommand::List { search, .. } => search.as_deref(),
-            _ => None,
+        let (query, files) = match command {
+            CatalogCommand::List { search, files, .. } => (search.as_deref(), *files),
+            _ => (None, false),
         };
-        for (kind, name, description) in list_items(&content, query)? {
+        for (kind, name, description) in list_items(&content, query, files)? {
             println!("{kind}\t{name}\t{description}");
         }
     }
     Ok(())
 }
 
-fn list_items(root: &Path, search: Option<&str>) -> Result<Vec<(String, String, String)>> {
+fn content_root(repo: &Path) -> std::path::PathBuf {
+    if repo.join("ai/agents").is_dir() {
+        repo.join("ai")
+    } else if repo.join("agents").is_dir() {
+        repo.to_path_buf()
+    } else {
+        repo.join("catalog")
+    }
+}
+
+fn list_items(
+    root: &Path,
+    search: Option<&str>,
+    files: bool,
+) -> Result<Vec<(String, String, String)>> {
     let mut items = Vec::new();
     for (kind, name) in available(root)? {
         items.push((
@@ -234,6 +323,10 @@ fn list_items(root: &Path, search: Option<&str>) -> Result<Vec<(String, String, 
     }
     for (name, kit) in kits(root)? {
         items.push(("kit".to_owned(), name, kit.description));
+    }
+    items.extend(bundles::listing(&bundles::discover(root)?, files));
+    if files {
+        items.extend(bundles::list_skill_files(root)?);
     }
     if let Some(query) = search {
         let query = query.to_lowercase();
@@ -336,7 +429,7 @@ fn fetch(url: &str, reference: &str, destination: &Path) -> Result<()> {
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    eprintln!("Using ws-ai {reference} at {commit}.");
+    eprintln!("Using ws-awesome {reference} at {commit}.");
     Ok(())
 }
 
@@ -480,7 +573,13 @@ fn kits(root: &Path) -> Result<Vec<(String, Kit)>> {
         if kit.name != name || kit.description.trim().is_empty() {
             bail!("kit '{name}' must have a matching name and a description");
         }
-        if kit.agents.is_empty() && kit.skills.is_empty() && kit.rules.is_empty() {
+        if kit.agents.is_empty()
+            && kit.skills.is_empty()
+            && kit.rules.is_empty()
+            && kit.hooks.is_empty()
+            && kit.harnesses.is_empty()
+            && kit.automation.is_empty()
+        {
             bail!("kit '{name}' must include at least one item");
         }
         result.push((name, kit));
@@ -490,6 +589,7 @@ fn kits(root: &Path) -> Result<Vec<(String, Kit)>> {
 }
 
 fn validate_content(root: &Path) -> Result<()> {
+    let bundles = bundles::discover(root)?;
     let items = available(root)?;
     for (kind, name) in &items {
         let path = match kind {
@@ -502,6 +602,18 @@ fn validate_content(root: &Path) -> Result<()> {
             .with_context(|| format!("invalid {} '{name}'", kind.name()))?;
     }
     for (name, kit) in kits(root)? {
+        bundles::select(
+            &bundles,
+            &[
+                ("hooks", &kit.hooks),
+                ("harness", &kit.harnesses),
+                ("automation", &kit.automation),
+            ],
+            &[],
+            false,
+            &TARGETS,
+        )
+        .with_context(|| format!("invalid bundle reference in kit '{name}'"))?;
         for (kind, names) in [
             (managed::Kind::Agent, kit.agents),
             (managed::Kind::Skill, kit.skills),
@@ -578,8 +690,16 @@ fn requested(selection: &Selection) -> Result<Vec<(managed::Kind, String)>> {
             }
         }
     }
-    if requested.is_empty() && selection.kit.is_empty() {
-        bail!("select --agent, --skill, --rule, --kit, or --all");
+    if requested.is_empty()
+        && selection.kit.is_empty()
+        && selection.hook.is_empty()
+        && selection.harness.is_empty()
+        && selection.automation.is_empty()
+        && selection.file.is_empty()
+    {
+        bail!(
+            "select --agent, --skill, --rule, --kit, --hook, --harness, --automation, --file, or --all"
+        );
     }
     Ok(requested)
 }
@@ -611,7 +731,9 @@ mod tests {
             let destination = repo.join(directory);
             fs::create_dir(&destination).unwrap();
             agents::copy_directory_contents(
-                &Path::new(env!("CARGO_MANIFEST_DIR")).join(directory),
+                &Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("ai")
+                    .join(directory),
                 &destination,
             )
             .unwrap();
@@ -659,6 +781,265 @@ mod tests {
             unreachable!()
         };
         run_with_repository(&cli, command, repo.to_str().unwrap())
+    }
+
+    #[test]
+    fn nested_bundles_target_selected_workspaces_and_protect_edits() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        let first = temp.path().join("first");
+        let second = temp.path().join("second");
+        let untouched = temp.path().join("untouched");
+        let all_tools = temp.path().join("all-tools");
+        for path in [&repo, &first, &second, &untouched, &all_tools] {
+            fs::create_dir(path).unwrap();
+        }
+        fs::create_dir(repo.join("ai")).unwrap();
+        agents::copy_directory_contents(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("ai"),
+            &repo.join("ai"),
+        )
+        .unwrap();
+        fs::create_dir(repo.join("ai/skills/testing/references")).unwrap();
+        fs::write(
+            repo.join("ai/skills/testing/references/checklist.md"),
+            "Check behavior.\n",
+        )
+        .unwrap();
+        fs::write(repo.join("ai/kits/team.toml"), "name = \"team\"\ndescription = \"Team bundle\"\nhooks = [\"change-check\"]\nharnesses = [\"engineering\"]\nautomation = [\"workspace-check\"]\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(
+                repo.join("ai/hooks/change-check/scripts/check.sh"),
+                fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+        }
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["add", "ai"]);
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "Fixture",
+            ],
+        );
+        git(&repo, &["tag", "bundle-v1"]);
+        let config = temp.path().join("config.toml");
+        fs::write(&config, format!(
+            "[workspace_profiles.one]\npath = {:?}\n[workspace_profiles.two]\npath = {:?}\n[workspace_profiles.other]\npath = {:?}\n[workspace_profiles.all_tools]\npath = {:?}\n",
+            first.to_str().unwrap(), second.to_str().unwrap(), untouched.to_str().unwrap(), all_tools.to_str().unwrap()
+        )).unwrap();
+        let execute = |args: &[&str]| -> Result<()> {
+            let mut argv = vec!["ws-ai", "--config", config.to_str().unwrap()];
+            argv.extend_from_slice(args);
+            let cli = Cli::try_parse_from(argv)?;
+            let crate::Command::Remote(ref command) = cli.command else {
+                unreachable!()
+            };
+            run_with_repository(&cli, command, repo.to_str().unwrap())
+        };
+        let base = [
+            "--ref",
+            "bundle-v1",
+            "--workspaces",
+            "one,two",
+            "--file",
+            "hooks/change-check/scripts",
+            "--target",
+            "claude",
+        ];
+        let mut dry = vec!["add"];
+        dry.extend(base);
+        dry.push("--dry-run");
+        execute(&dry).unwrap();
+        assert!(!first.join(".claude").exists());
+        let mut add = vec!["add"];
+        add.extend(base);
+        execute(&add).unwrap();
+        for root in [&first, &second] {
+            assert!(root.join(".claude/hooks/change-check.sh").is_file());
+            assert!(!root.join(".cursor/hooks/change-check.sh").exists());
+        }
+        assert!(!untouched.join(".claude").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_ne!(
+                fs::metadata(first.join(".claude/hooks/change-check.sh"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o111,
+                0
+            );
+        }
+        fs::write(first.join(".claude/hooks/change-check.sh"), "local edit").unwrap();
+        let mut update = vec!["update"];
+        update.extend(base);
+        assert!(execute(&update).is_err());
+        assert_eq!(
+            fs::read_to_string(first.join(".claude/hooks/change-check.sh")).unwrap(),
+            "local edit"
+        );
+        update.push("--force");
+        execute(&update).unwrap();
+        let mut remove = vec!["remove"];
+        remove.extend(base);
+        execute(&remove).unwrap();
+        assert!(!first.join(".claude/hooks/change-check.sh").exists());
+        assert!(!second.join(".claude/hooks/change-check.sh").exists());
+
+        assert!(
+            execute(&[
+                "add",
+                "--ref",
+                "bundle-v1",
+                "--workspaces",
+                "one,missing",
+                "--hook",
+                "change-check"
+            ])
+            .is_err()
+        );
+        execute(&[
+            "add",
+            "--ref",
+            "bundle-v1",
+            "--workspaces",
+            "one,two",
+            "--file",
+            "skills/testing/references",
+            "--target",
+            "copilot",
+        ])
+        .unwrap();
+        assert!(
+            first
+                .join(".github/skills/testing/references/checklist.md")
+                .is_file()
+        );
+        assert!(
+            second
+                .join(".github/skills/testing/references/checklist.md")
+                .is_file()
+        );
+        assert!(!first.join(".github/skills/testing/SKILL.md").exists());
+        assert!(
+            execute(&[
+                "add",
+                "--ref",
+                "bundle-v1",
+                "--workspaces",
+                "one",
+                "--skill",
+                "testing",
+                "--target",
+                "copilot"
+            ])
+            .is_err()
+        );
+        execute(&[
+            "remove",
+            "--ref",
+            "bundle-v1",
+            "--workspaces",
+            "one,two",
+            "--file",
+            "skills/testing/references",
+            "--target",
+            "copilot",
+        ])
+        .unwrap();
+        assert!(
+            !first
+                .join(".github/skills/testing/references/checklist.md")
+                .exists()
+        );
+        execute(&[
+            "add",
+            "--ref",
+            "bundle-v1",
+            "--workspaces",
+            "other",
+            "--all",
+            "--target",
+            "claude",
+        ])
+        .unwrap();
+        assert!(untouched.join(".claude/hooks/change-check.sh").is_file());
+        assert!(
+            untouched
+                .join(".ws/harness/engineering/workflow.md")
+                .is_file()
+        );
+        assert!(
+            untouched
+                .join(".ws/automation/workspace-check/summary.sh")
+                .is_file()
+        );
+        assert!(
+            untouched
+                .join(".claude/agents/principal-reviewer.md")
+                .is_file()
+        );
+        execute(&[
+            "add",
+            "--ref",
+            "bundle-v1",
+            "--workspaces",
+            "one",
+            "--kit",
+            "team",
+            "--target",
+            "cursor",
+        ])
+        .unwrap();
+        assert!(first.join(".cursor/hooks/change-check.sh").is_file());
+        assert!(first.join(".ws/harness/engineering/workflow.md").is_file());
+        execute(&[
+            "add",
+            "--ref",
+            "bundle-v1",
+            "--workspaces",
+            "all_tools",
+            "--all",
+        ])
+        .unwrap();
+        for path in [
+            ".claude/agents/principal-reviewer.md",
+            ".github/agents/principal-reviewer.agent.md",
+            ".gemini/agents/principal-reviewer.md",
+            ".cursor/agents/principal-reviewer.md",
+            "AGENTS.md",
+            ".claude/hooks/change-check.sh",
+            ".cursor/hooks/change-check.sh",
+            ".ws/harness/engineering/workflow.md",
+            ".ws/automation/workspace-check/summary.sh",
+        ] {
+            assert!(all_tools.join(path).is_file(), "{path}");
+        }
+        assert!(!first.join(".claude/hooks/change-check.sh").exists());
+        assert!(
+            execute(&[
+                "add",
+                "--ref",
+                "bundle-v1",
+                "--workspaces",
+                "one",
+                "--file",
+                "hooks/change-check/../bundle.toml"
+            ])
+            .is_err()
+        );
     }
 
     #[test]
@@ -1017,7 +1398,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         populate(temp.path());
         validate_content(temp.path()).unwrap();
-        let matches = list_items(temp.path(), Some("SECURITY")).unwrap();
+        let matches = list_items(temp.path(), Some("SECURITY"), false).unwrap();
         assert!(
             matches
                 .iter()

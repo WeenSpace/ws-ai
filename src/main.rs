@@ -7,6 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 mod agents;
+mod bundles;
 mod managed;
 mod remote;
 
@@ -30,6 +31,9 @@ struct Cli {
     workspace_profile: Option<String>,
     #[arg(long, global = true)]
     all_workspaces: bool,
+    /// Select several registered workspace names, separated by commas or repeated.
+    #[arg(long, global = true, value_delimiter = ',', conflicts_with_all = ["workspace", "workspace_profile", "all_workspaces"])]
+    workspaces: Vec<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -110,7 +114,8 @@ enum CatalogCommand {
     },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Deserialize)]
+#[serde(rename_all = "lowercase")]
 enum Target {
     Claude,
     Codex,
@@ -151,7 +156,11 @@ fn run(cli: Cli) -> Result<()> {
             })?;
         }
         Command::Agent { command } => {
-            if cli.workspace.is_some() || cli.workspace_profile.is_some() || cli.all_workspaces {
+            if cli.workspace.is_some()
+                || cli.workspace_profile.is_some()
+                || cli.all_workspaces
+                || !cli.workspaces.is_empty()
+            {
                 bail!("workspace selection applies only to agent copy");
             }
             let agent_home = cli.agent_home.unwrap_or_else(agents::default_catalog_path);
@@ -179,7 +188,11 @@ fn run_catalog(cli: &Cli, catalog: &Path, kind: &str, command: &CatalogCommand) 
     let directory = catalog.join(kind);
     match command {
         CatalogCommand::List => {
-            if cli.workspace.is_some() || cli.workspace_profile.is_some() || cli.all_workspaces {
+            if cli.workspace.is_some()
+                || cli.workspace_profile.is_some()
+                || cli.all_workspaces
+                || !cli.workspaces.is_empty()
+            {
                 bail!("workspace selection applies only to copy");
             }
             if !directory.exists() {
@@ -195,7 +208,11 @@ fn run_catalog(cli: &Cli, catalog: &Path, kind: &str, command: &CatalogCommand) 
             }
         }
         CatalogCommand::Add { name, source } => {
-            if cli.workspace.is_some() || cli.workspace_profile.is_some() || cli.all_workspaces {
+            if cli.workspace.is_some()
+                || cli.workspace_profile.is_some()
+                || cli.all_workspaces
+                || !cli.workspaces.is_empty()
+            {
                 bail!("workspace selection applies only to copy");
             }
             agents::validate_name(name)?;
@@ -344,6 +361,24 @@ fn selected_workspaces(cli: &Cli) -> Result<Vec<PathBuf>> {
         }
         return Ok(paths);
     }
+    if !cli.workspaces.is_empty() {
+        let mut seen = BTreeSet::new();
+        let mut paths = Vec::new();
+        for name in &cli.workspaces {
+            let profile = config
+                .workspace_profiles
+                .get(name)
+                .with_context(|| format!("unknown workspace profile '{name}'"))?;
+            let path = profile
+                .path
+                .canonicalize()
+                .with_context(|| format!("workspace profile '{name}' has an invalid directory"))?;
+            if seen.insert(path.clone()) {
+                paths.push(path);
+            }
+        }
+        return Ok(paths);
+    }
     if let Some(name) = cli
         .workspace_profile
         .as_ref()
@@ -361,23 +396,14 @@ fn selected_workspaces(cli: &Cli) -> Result<Vec<PathBuf>> {
 }
 
 fn default_config_path() -> PathBuf {
-    if cfg!(target_os = "windows") {
-        env::var_os("APPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("ws/config.toml")
-    } else if cfg!(target_os = "macos") {
-        env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("Library/Application Support/ws/config.toml")
+    let home = if cfg!(windows) {
+        env::var_os("USERPROFILE").or_else(|| env::var_os("HOME"))
     } else {
-        env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("ws/config.toml")
-    }
+        env::var_os("HOME")
+    };
+    home.map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".ws/.ws.toml")
 }
 
 #[cfg(test)]

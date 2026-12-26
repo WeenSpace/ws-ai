@@ -1,0 +1,12 @@
+name = "change-check"
+description = "Copy a non-destructive Git whitespace check for supported hook integrations."
+
+[[files]]
+source = "scripts/check.sh"
+destination = ".claude/hooks/change-check.sh"
+target = "claude"
+
+[[files]]
+source = "scripts/check.sh"
+destination = ".cursor/hooks/change-check.sh"
+target = "cursor"
